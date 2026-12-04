@@ -3,7 +3,30 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.3 (2026-12-03).
+ * MQTT transmission. Version 1.5 (2026-12-03).
+ *
+ * v1.5: after a firmware update, the first boot
+ * announces once on the DCR channel that the same
+ * reports may be forwarded twice while the resend
+ * store and the duplicate history rebuild, and
+ * that this is normal operation, not a fault
+ * (YNGMT, 2026-12-03). The running version string
+ * (FW_VERSION) is kept in /fwver.txt on the log
+ * filesystem; a mismatch at boot means a new
+ * firmware has just been flashed. Ordinary
+ * reboots stay silent.
+ *
+ * v1.4: the forwarded text's first line no longer
+ * repeats what the body already says (YNGMT,
+ * 2026-12-03). It is the reception time only; the
+ * MT= / DC= tokens are gone (the body's first line
+ * names the category in Japanese), and RC= is
+ * appended only when the report class is not the
+ * normal one (Rc != 1), because the first line is
+ * the only place the normal / training / test
+ * distinction appears - the body does not carry
+ * it. The MT44 first line likewise drops its MT=
+ * token. The DCR STATUS text is unchanged.
  *
  * v1.3: transmit ordering, grouping and emergency
  * preemption (YNGMT, 2026-12-03), on top of the two
@@ -688,6 +711,12 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
 #define LOG_PATH "/log.txt"
 #define LOG_OLD_PATH "/log.old.txt"
 #define LOG_MAX_BYTES (256 * 1024)
+/* v1.5: firmware version and its marker file (see
+ * checkFwUpdateNotice below). Bump FW_VERSION with
+ * every release; it drives the update detection
+ * and is named in the boot log line. */
+#define FW_VERSION "1.5"
+#define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
 static void logStamp(char *buf, size_t n)
@@ -1407,11 +1436,12 @@ static void processFrame43(const uint8_t *sf)
     }
   }
   /* New report: decode and assemble the forwarded text.
-   * The first line is the reception time (NTP, JST) and
-   * the report's own attributes - the same first line
-   * the old chain forwarded. Before NTP sync the clock
-   * reads 1970 + uptime, as the old chain's did before
-   * its GNSS fix. */
+   * The first line is the reception time (NTP, JST);
+   * v1.4: no MT= / DC= tokens (the body names the
+   * category), and RC= only when Rc is not the normal
+   * class - Rc is carried nowhere else. Before NTP
+   * sync the clock reads 1970 + uptime, as the old
+   * chain's did before its GNSS fix. */
   time_t t = time(nullptr);
   struct tm tmv;
   localtime_r(&t, &tmv);
@@ -1425,10 +1455,18 @@ static void processFrame43(const uint8_t *sf)
   const char *body = report.GetReport();
   static char text[RESEND_TEXT_MAX];
   int hl = snprintf(text, sizeof(text),
-                    "%04d/%02d/%02d %02d:%02d:%02d MT=43 RC=%d DC=%d\n",
+                    "%04d/%02d/%02d %02d:%02d:%02d",
                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                    tmv.tm_hour, tmv.tm_min, tmv.tm_sec, rc, dc);
-  if (hl < 0 || (size_t)hl >= sizeof(text)) return;   /* cannot happen */
+                    tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+  if (hl < 0 || (size_t)hl >= sizeof(text) - 16) return;   /* cannot happen */
+  if (rc != 1) {   /* v1.4: Rc shown only when not the normal class */
+    int rl = snprintf(text + hl, sizeof(text) - (size_t)hl,
+                      " RC=%d", rc);
+    if (rl < 0) return;   /* cannot happen */
+    hl += rl;
+  }
+  text[hl++] = '\n';
+  text[hl] = '\0';
   size_t len = appendBodyNoBlanks(text, sizeof(text),
                                   (size_t)hl, body);
   /* v1.3: DC=1 (the emergency earthquake report) is
@@ -1482,7 +1520,7 @@ static void processFrame44(const uint8_t *sf)
   localtime_r(&t, &tmv);
   static char text[RESEND_TEXT_MAX];   /* static: see processFrame43 */
   int hl = snprintf(text, sizeof(text),
-                    "%04d/%02d/%02d %02d:%02d:%02d MT=44\n",
+                    "%04d/%02d/%02d %02d:%02d:%02d\n",
                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
   if (hl < 0 || (size_t)hl >= sizeof(text)) return;   /* cannot happen */
@@ -2273,6 +2311,44 @@ static void nodeInfoService()
 
 /* ---------------- setup / loop ---------------- */
 
+/* v1.5: if this boot is the first one after a
+ * firmware update, announce it once on the DCR
+ * channel (job, priority 0, a single round). The
+ * wording is YNGMT's (2026-12-03): it says the
+ * firmware was updated, that the same reports may
+ * be forwarded twice while the resend store and
+ * the duplicate history rebuild, and that this is
+ * normal operation, not a fault - so the duplicates
+ * are not mistaken for a bug. The version marker is
+ * written before the job is queued, so a failed
+ * transmission never repeats the announcement on
+ * later boots. */
+static void checkFwUpdateNotice()
+{
+  if (!s_logReady) return;
+  char stored[16] = "";
+  File f = LittleFS.open(FWVER_PATH, "r");
+  if (f) {
+    size_t n = f.readBytes(stored, sizeof(stored) - 1);
+    stored[n] = '\0';
+    f.close();
+    while (n > 0 && (stored[n - 1] == '\n' || stored[n - 1] == '\r' ||
+                     stored[n - 1] == ' ')) {
+      stored[--n] = '\0';
+    }
+  }
+  if (strcmp(stored, FW_VERSION) == 0) return;   /* same firmware */
+  f = LittleFS.open(FWVER_PATH, "w");
+  if (f) {
+    f.print(FW_VERSION);
+    f.close();
+  }
+  static const char text[] =
+      "FWを更新しました。再起動直後は衛星からのデータを再構築するため、"
+      "同じ通報が重複することがあります。正常な動作で不具合ではありません。";
+  enqueueJobR(text, sizeof(text) - 1, 0, 1, 0);
+}
+
 void setup()
 {
   Serial.begin(115200);
@@ -2327,10 +2403,14 @@ void setup()
   Serial.println("Type 'name' to show this node's name and broadcast it (NodeInfo).");
   if (s_logReady) {
     Serial.println("[log] flash log ready");
-    logLine("boot", "DcReportManagerTx v1.3 start");
+    char bootMsg[48];
+    snprintf(bootMsg, sizeof(bootMsg),
+             "DcReportManagerTx v%s start", FW_VERSION);
+    logLine("boot", bootMsg);
   } else {
     Serial.println("[log] flash log NOT available");
   }
+  checkFwUpdateNotice();   /* v1.5 */
   Serial.println("[link] waiting for data from Spresense...");
 }
 
