@@ -3,7 +3,15 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.6 (2026-12-04).
+ * MQTT transmission. Version 1.7 (2026-12-04).
+ *
+ * v1.7: the update announcement's wording now
+ * matches the v1.6 behaviour (YNGMT's text,
+ * 2026-12-04): it names the new version and says
+ * the already-reported reports could not be
+ * restored and are being rebuilt, so duplicates
+ * may be sent - normal operation, not a fault.
+ * 191 bytes with version "1.7", a single packet.
  *
  * v1.6: the duplicate history and the re-send
  * store are kept on flash (/state.bin, CRC-checked,
@@ -732,7 +740,7 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
  * fwCheckVersion below). Bump FW_VERSION with
  * every release; it drives the update detection
  * and is named in the boot log line. */
-#define FW_VERSION "1.6"
+#define FW_VERSION "1.7"
 #define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
@@ -1280,9 +1288,6 @@ static void touchResend(const uint8_t *key, uint8_t keyLen,
 #define STATE_PATH "/state.bin"
 #define STATE_TMP_PATH "/state.tmp"
 #define STATE_VERSION 1
-#define STATE_NOTICE_TEXT \
-  "FWを更新しました。再起動直後は衛星からのデータを再構築するため、" \
-  "同じ通報が重複することがあります。正常な動作で不具合ではありません。"
 
 static uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n)
 {
@@ -1469,7 +1474,7 @@ static void stateLoad()
 
 /* Called from loop(): convert the restored epoch
  * timestamps to uptime seconds once NTP time is
- * valid, decide the v1.5 update announcement, and
+ * valid, decide the update announcement, and
  * flush a dirty state at most every 300 s. The
  * announcement is the fallback for a missing or
  * corrupt state file: it goes out only when the
@@ -1523,8 +1528,16 @@ static void stateService()
       (s_stateRestored || millis() > 180000UL)) {
     s_noticeDecided = true;
     if (s_fwChanged && !s_stateRestored) {
-      static const char text[] = STATE_NOTICE_TEXT;
-      enqueueJobR(text, sizeof(text) - 1, 0, 1, 0);
+      /* v1.7: YNGMT's wording, matched to the v1.6
+       * behaviour; the version is FW_VERSION. */
+      static char text[224];
+      int n = snprintf(text, sizeof(text),
+                       "FWを%sに更新しました。既通報が復元できなかったため再構築中です。"
+                       "重複送信することがありますが、正常な動作で不具合ではありません。",
+                       FW_VERSION);
+      if (n > 0 && (size_t)n < sizeof(text)) {
+        enqueueJobR(text, (size_t)n, 0, 1, 0);
+      }
     }
   }
   if (s_stateDirty && !s_statePending) {
