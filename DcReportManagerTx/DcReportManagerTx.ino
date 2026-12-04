@@ -3,7 +3,24 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.5 (2026-12-03).
+ * MQTT transmission. Version 1.6 (2026-12-04).
+ *
+ * v1.6: the duplicate history and the re-send
+ * store are kept on flash (/state.bin, CRC-checked,
+ * written through a temporary file) and restored
+ * at boot, so a reboot - a firmware update above
+ * all - no longer makes the still-broadcast reports
+ * be forwarded once more while the state rebuilds
+ * (YNGMT, 2026-12-04). The stored timestamps are
+ * epoch seconds; they are converted back to uptime
+ * seconds once NTP time is valid. The store is
+ * saved on every new report, flushed at most every
+ * 300 s while duplicates keep arriving, and flushed
+ * once more when an OTA update starts. The v1.5
+ * update announcement stays as the fallback: it is
+ * sent only when the firmware changed AND the
+ * state could not be restored (missing or corrupt
+ * file, or no valid time within 180 s of boot).
  *
  * v1.5: after a firmware update, the first boot
  * announces once on the DCR channel that the same
@@ -712,10 +729,10 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
 #define LOG_OLD_PATH "/log.old.txt"
 #define LOG_MAX_BYTES (256 * 1024)
 /* v1.5: firmware version and its marker file (see
- * checkFwUpdateNotice below). Bump FW_VERSION with
+ * fwCheckVersion below). Bump FW_VERSION with
  * every release; it drives the update detection
  * and is named in the boot log line. */
-#define FW_VERSION "1.5"
+#define FW_VERSION "1.6"
 #define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
@@ -1078,10 +1095,10 @@ static uint32_t mt43ExpirySec(int dc)
  * warning that continues to be issued is re-sent at
  * the scheduled hours for as long as its duplicate
  * judgement keeps firing (YNGMT's rule, 2026-12-01).
- * No persistence is needed across a XIAO reboot: the
- * peer keeps sending every frame, so the history and
- * the store rebuild from the stream within one
- * rotation. */
+ * v1.6: the store and the duplicate history are
+ * persisted on flash (the state section below), so
+ * they survive a reboot instead of rebuilding from
+ * the stream over one rotation. */
 #define RESEND_COUNT 12
 #define RESEND_TEXT_MAX 2176
 #define RESEND_ACTIVE_SEC 900
@@ -1098,6 +1115,22 @@ struct ResendEntry {
 static ResendEntry s_resend[RESEND_COUNT];
 static uint8_t s_resendIdx = 0;
 static uint32_t s_resendCtr = 0;   /* v1.3: first-seen counter */
+
+/* v1.6 state persistence (the state section below
+ * touchResend): the duplicate history and the store
+ * above are saved to /state.bin on the log filesystem
+ * and restored at boot. The timestamps in the file
+ * are epoch seconds; s_pend*Epoch hold them between
+ * the load (at boot) and the conversion to uptime
+ * seconds (once NTP time is valid). */
+static bool s_stateDirty = false;    /* store changed since last save */
+static bool s_statePending = false;  /* loaded, awaiting conversion */
+static bool s_stateRestored = false; /* conversion completed */
+static bool s_fwChanged = false;     /* this boot runs a new firmware */
+static bool s_noticeDecided = false; /* update announcement decided */
+static uint32_t s_pend43Epoch[HISTORY_COUNT];
+static uint32_t s_pend44Epoch[HISTORY_COUNT];
+static uint32_t s_pendResendEpoch[RESEND_COUNT];
 
 /* ---- dedupe keys: ported verbatim from
  * DcReportMonitorAllUart v1.5 ---- */
@@ -1213,6 +1246,7 @@ static void storeResend(const uint8_t *key, uint8_t keyLen, int mt,
   e.lastSeenSec = millis() / 1000;
   strncpy(e.text, text, sizeof(e.text) - 1);
   e.text[sizeof(e.text) - 1] = '\0';
+  s_stateDirty = true;   /* v1.6 */
 }
 
 static void touchResend(const uint8_t *key, uint8_t keyLen,
@@ -1222,7 +1256,283 @@ static void touchResend(const uint8_t *key, uint8_t keyLen,
     if (s_resend[i].keyLen == keyLen &&
         memcmp(s_resend[i].key, key, keyLen) == 0) {
       s_resend[i].lastSeenSec = nowSec;
+      s_stateDirty = true;   /* v1.6: flushed at most every 300 s */
       return;
+    }
+  }
+}
+
+/* ---- v1.6 state persistence ----
+ * /state.bin layout (all integers little-endian,
+ * written and read in exactly this order):
+ *   magic "DCRS", version u8, mt43 index u8,
+ *   mt44 index u8, resend index u8, resend counter
+ *   u32, save epoch u32, save uptime u32,
+ *   MT43 keys 48 x 28, MT43 epochs 48 x u32,
+ *   MT44 keys 48 x 27, MT44 epochs 48 x u32,
+ *   resend entries 12 x (key 28, keyLen u8, mt u8,
+ *   prio u8, dc u8, firstSeq u32, lastSeen epoch
+ *   u32, text 2176), CRC-32 u32 over all the above.
+ * The file is written to /state.tmp and renamed, so
+ * a power cut mid-save keeps the previous file; a
+ * bad CRC makes the load ignore the file entirely.
+ * Epoch 0 marks an empty history slot. */
+#define STATE_PATH "/state.bin"
+#define STATE_TMP_PATH "/state.tmp"
+#define STATE_VERSION 1
+#define STATE_NOTICE_TEXT \
+  "FWを更新しました。再起動直後は衛星からのデータを再構築するため、" \
+  "同じ通報が重複することがあります。正常な動作で不具合ではありません。"
+
+static uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n)
+{
+  while (n--) {
+    crc ^= *p++;
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320UL & (uint32_t)-(int32_t)(crc & 1));
+    }
+  }
+  return crc;
+}
+
+static File s_stateOut;
+static uint32_t s_stateCrc;
+
+static void stateWrite(const void *p, size_t n)
+{
+  s_stateOut.write((const uint8_t *)p, n);
+  s_stateCrc = crc32Update(s_stateCrc, (const uint8_t *)p, n);
+}
+
+/* Save the history and the store. Without valid
+ * epoch time the entries cannot be dated, so the
+ * save is skipped (any earlier file stays). While a
+ * restored state still awaits conversion, saving is
+ * deferred through the dirty flag. */
+static void stateSave()
+{
+  if (!s_logReady) return;
+  if (s_statePending) {
+    s_stateDirty = true;
+    return;
+  }
+  time_t nowEp = time(nullptr);
+  if (nowEp < 1700000000) return;
+  uint32_t nowUp = millis() / 1000;
+  int32_t off = (int32_t)(nowEp - (time_t)nowUp);
+  File f = LittleFS.open(STATE_TMP_PATH, "w");
+  if (!f) return;
+  s_stateOut = f;
+  s_stateCrc = 0xFFFFFFFFUL;
+  uint8_t hdr[4] = { 'D', 'C', 'R', 'S' };
+  stateWrite(hdr, 4);
+  uint8_t v8 = STATE_VERSION;
+  stateWrite(&v8, 1);
+  v8 = (uint8_t)s_mt43_index;
+  stateWrite(&v8, 1);
+  v8 = (uint8_t)s_mt44_index;
+  stateWrite(&v8, 1);
+  v8 = s_resendIdx;
+  stateWrite(&v8, 1);
+  stateWrite(&s_resendCtr, 4);
+  uint32_t u32 = (uint32_t)nowEp;
+  stateWrite(&u32, 4);
+  stateWrite(&nowUp, 4);
+  stateWrite(s_mt43_history, sizeof(s_mt43_history));
+  for (int i = 0; i < HISTORY_COUNT; i++) {
+    u32 = s_mt43_histSec[i] ? s_mt43_histSec[i] + (uint32_t)off : 0;
+    stateWrite(&u32, 4);
+  }
+  stateWrite(s_mt44_history, sizeof(s_mt44_history));
+  for (int i = 0; i < HISTORY_COUNT; i++) {
+    u32 = s_mt44_histSec[i] ? s_mt44_histSec[i] + (uint32_t)off : 0;
+    stateWrite(&u32, 4);
+  }
+  for (int i = 0; i < RESEND_COUNT; i++) {
+    const ResendEntry &e = s_resend[i];
+    stateWrite(e.key, sizeof(e.key));
+    stateWrite(&e.keyLen, 1);
+    stateWrite(&e.mt, 1);
+    stateWrite(&e.prio, 1);
+    stateWrite(&e.dc, 1);
+    stateWrite(&e.firstSeq, 4);
+    u32 = e.lastSeenSec ? e.lastSeenSec + (uint32_t)off : 0;
+    stateWrite(&u32, 4);
+    stateWrite(e.text, sizeof(e.text));
+  }
+  uint32_t crc = s_stateCrc ^ 0xFFFFFFFFUL;
+  f.write((const uint8_t *)&crc, 4);
+  f.close();
+  s_stateOut = File();
+  LittleFS.remove(STATE_PATH);
+  if (LittleFS.rename(STATE_TMP_PATH, STATE_PATH)) {
+    s_stateDirty = false;
+  }
+}
+
+/* Read and verify the whole file first (magic,
+ * version, CRC); only a valid file is loaded, in a
+ * second pass, into the live arrays. The epoch
+ * timestamps wait in s_pend*Epoch for conversion. */
+static void stateLoad()
+{
+  if (!s_logReady) return;
+  File f = LittleFS.open(STATE_PATH, "r");
+  if (!f) return;
+  size_t total = f.size();
+  static const size_t expect =
+      4 + 1 + 1 + 1 + 1 + 4 + 4 + 4 +
+      HISTORY_COUNT * MT43_KEY_LEN + HISTORY_COUNT * 4 +
+      HISTORY_COUNT * MT44_KEY_LEN + HISTORY_COUNT * 4 +
+      RESEND_COUNT * (MT43_KEY_LEN + 4 + 4 + 4 + RESEND_TEXT_MAX) + 4;
+  if (total != expect) {
+    f.close();
+    return;
+  }
+  uint32_t crc = 0xFFFFFFFFUL;
+  uint8_t buf[512];
+  size_t left = total - 4;
+  while (left > 0) {
+    size_t chunk = left < sizeof(buf) ? left : sizeof(buf);
+    size_t got = f.readBytes((char *)buf, chunk);
+    if (got != chunk) {
+      f.close();
+      return;
+    }
+    crc = crc32Update(crc, buf, chunk);
+    left -= chunk;
+  }
+  uint32_t storedCrc = 0;
+  if (f.readBytes((char *)&storedCrc, 4) != 4 ||
+      storedCrc != (crc ^ 0xFFFFFFFFUL)) {
+    f.close();
+    return;
+  }
+  f.seek(0);
+  uint8_t hdr[4];
+  if (f.readBytes((char *)hdr, 4) != 4 ||
+      memcmp(hdr, "DCRS", 4) != 0) {
+    f.close();
+    return;
+  }
+  uint8_t v8;
+  if (f.readBytes((char *)&v8, 1) != 1 || v8 != STATE_VERSION) {
+    f.close();
+    return;
+  }
+  uint8_t i43, i44, ir;
+  uint32_t ctr, saveEp, saveUp;
+  if (f.readBytes((char *)&i43, 1) != 1 ||
+      f.readBytes((char *)&i44, 1) != 1 ||
+      f.readBytes((char *)&ir, 1) != 1 ||
+      f.readBytes((char *)&ctr, 4) != 4 ||
+      f.readBytes((char *)&saveEp, 4) != 4 ||
+      f.readBytes((char *)&saveUp, 4) != 4) {
+    f.close();
+    return;
+  }
+  if (f.readBytes((char *)s_mt43_history, sizeof(s_mt43_history)) !=
+          sizeof(s_mt43_history) ||
+      f.readBytes((char *)s_pend43Epoch, sizeof(s_pend43Epoch)) !=
+          sizeof(s_pend43Epoch) ||
+      f.readBytes((char *)s_mt44_history, sizeof(s_mt44_history)) !=
+          sizeof(s_mt44_history) ||
+      f.readBytes((char *)s_pend44Epoch, sizeof(s_pend44Epoch)) !=
+          sizeof(s_pend44Epoch)) {
+    f.close();
+    return;
+  }
+  for (int i = 0; i < RESEND_COUNT; i++) {
+    ResendEntry &e = s_resend[i];
+    if (f.readBytes((char *)e.key, sizeof(e.key)) != sizeof(e.key) ||
+        f.readBytes((char *)&e.keyLen, 1) != 1 ||
+        f.readBytes((char *)&e.mt, 1) != 1 ||
+        f.readBytes((char *)&e.prio, 1) != 1 ||
+        f.readBytes((char *)&e.dc, 1) != 1 ||
+        f.readBytes((char *)&e.firstSeq, 4) != 4 ||
+        f.readBytes((char *)&s_pendResendEpoch[i], 4) != 4 ||
+        f.readBytes((char *)e.text, sizeof(e.text)) != sizeof(e.text)) {
+      f.close();
+      return;
+    }
+    e.text[sizeof(e.text) - 1] = '\0';
+    e.lastSeenSec = 0;   /* set by the conversion */
+  }
+  f.close();
+  s_mt43_index = i43 % HISTORY_COUNT;
+  s_mt44_index = i44 % HISTORY_COUNT;
+  s_resendIdx = ir % RESEND_COUNT;
+  s_resendCtr = ctr;
+  s_statePending = true;
+  logLine("state", "history and re-send store restored from flash");
+}
+
+/* Called from loop(): convert the restored epoch
+ * timestamps to uptime seconds once NTP time is
+ * valid, decide the v1.5 update announcement, and
+ * flush a dirty state at most every 300 s. The
+ * announcement is the fallback for a missing or
+ * corrupt state file: it goes out only when the
+ * firmware changed and the state was not restored
+ * (decision at the latest 180 s after boot). */
+static void stateService()
+{
+  if (s_statePending && time(nullptr) > 1700000000) {
+    uint32_t nowUp = millis() / 1000;
+    uint32_t nowEp = (uint32_t)time(nullptr);
+    for (int i = 0; i < HISTORY_COUNT; i++) {
+      if (s_pend43Epoch[i] != 0) {
+        uint32_t age = nowEp - s_pend43Epoch[i];
+        if (age <= 86400UL) {
+          s_mt43_histSec[i] = nowUp - age;
+        } else {
+          memset(s_mt43_history[i], 0, MT43_KEY_LEN);
+        }
+      }
+      if (s_pend44Epoch[i] != 0) {
+        uint32_t age = nowEp - s_pend44Epoch[i];
+        if (age <= 86400UL) {
+          s_mt44_histSec[i] = nowUp - age;
+        } else {
+          memset(s_mt44_history[i], 0, MT44_KEY_LEN);
+        }
+      }
+    }
+    for (int i = 0; i < RESEND_COUNT; i++) {
+      if (s_resend[i].keyLen != 0 && s_pendResendEpoch[i] != 0) {
+        uint32_t age = nowEp - s_pendResendEpoch[i];
+        if (age <= RESEND_ACTIVE_SEC) {
+          /* A duplicate seen since boot (touchResend)
+           * may already hold a fresher time; keep the
+           * later of the two. */
+          uint32_t conv = nowUp - age;
+          if (s_resend[i].lastSeenSec == 0 ||
+              (int32_t)(conv - s_resend[i].lastSeenSec) > 0) {
+            s_resend[i].lastSeenSec = conv;
+          }
+        } else {
+          s_resend[i].keyLen = 0;   /* went stale while off */
+        }
+      }
+    }
+    s_statePending = false;
+    s_stateRestored = true;
+    if (s_stateDirty) stateSave();
+  }
+  if (!s_noticeDecided &&
+      (s_stateRestored || millis() > 180000UL)) {
+    s_noticeDecided = true;
+    if (s_fwChanged && !s_stateRestored) {
+      static const char text[] = STATE_NOTICE_TEXT;
+      enqueueJobR(text, sizeof(text) - 1, 0, 1, 0);
+    }
+  }
+  if (s_stateDirty && !s_statePending) {
+    static uint32_t lastFlush = 0;
+    uint32_t now = millis();
+    if (now - lastFlush >= 300000UL) {
+      lastFlush = now;
+      stateSave();
     }
   }
 }
@@ -1480,6 +1790,7 @@ static void processFrame43(const uint8_t *sf)
     memcpy(s_mt43_history[s_mt43_index], key, MT43_KEY_LEN);
     s_mt43_histSec[s_mt43_index] = nowSec;
     s_mt43_index = (s_mt43_index + 1) % HISTORY_COUNT;
+    stateSave();   /* v1.6: persist history + re-send store */
   }
 }
 
@@ -1532,6 +1843,7 @@ static void processFrame44(const uint8_t *sf)
     memcpy(s_mt44_history[s_mt44_index], key, MT44_KEY_LEN);
     s_mt44_histSec[s_mt44_index] = nowSec;
     s_mt44_index = (s_mt44_index + 1) % HISTORY_COUNT;
+    stateSave();   /* v1.6: persist history + re-send store */
   }
 }
 
@@ -1924,6 +2236,7 @@ static void otaBegin()
   if (OTA_PASSWORD[0] != '\0') ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([]() {
     Serial.println("[ota] update starting - LoRa TX pauses");
+    stateSave();   /* v1.6: flush the state before the update reboot */
   });
   ArduinoOTA.onEnd([]() {
     Serial.println("[ota] update done, rebooting");
@@ -2311,19 +2624,14 @@ static void nodeInfoService()
 
 /* ---------------- setup / loop ---------------- */
 
-/* v1.5: if this boot is the first one after a
- * firmware update, announce it once on the DCR
- * channel (job, priority 0, a single round). The
- * wording is YNGMT's (2026-12-03): it says the
- * firmware was updated, that the same reports may
- * be forwarded twice while the resend store and
- * the duplicate history rebuild, and that this is
- * normal operation, not a fault - so the duplicates
- * are not mistaken for a bug. The version marker is
- * written before the job is queued, so a failed
- * transmission never repeats the announcement on
- * later boots. */
-static void checkFwUpdateNotice()
+/* v1.5: detect the first boot of a new firmware by
+ * comparing FW_VERSION with the marker kept in
+ * /fwver.txt, and update the marker. v1.6: the
+ * announcement itself is decided later, in
+ * stateService(), because it is now only the
+ * fallback for a state file that could not be
+ * restored; this function only records the fact. */
+static void fwCheckVersion()
 {
   if (!s_logReady) return;
   char stored[16] = "";
@@ -2338,15 +2646,12 @@ static void checkFwUpdateNotice()
     }
   }
   if (strcmp(stored, FW_VERSION) == 0) return;   /* same firmware */
+  s_fwChanged = true;
   f = LittleFS.open(FWVER_PATH, "w");
   if (f) {
     f.print(FW_VERSION);
     f.close();
   }
-  static const char text[] =
-      "FWを更新しました。再起動直後は衛星からのデータを再構築するため、"
-      "同じ通報が重複することがあります。正常な動作で不具合ではありません。";
-  enqueueJobR(text, sizeof(text) - 1, 0, 1, 0);
 }
 
 void setup()
@@ -2410,7 +2715,8 @@ void setup()
   } else {
     Serial.println("[log] flash log NOT available");
   }
-  checkFwUpdateNotice();   /* v1.5 */
+  fwCheckVersion();   /* v1.5/v1.6 */
+  stateLoad();        /* v1.6 */
   Serial.println("[link] waiting for data from Spresense...");
 }
 
@@ -2507,6 +2813,7 @@ void loop()
   mqttService();
   heartbeatService();
   nodeInfoService();
+  stateService();   /* v1.6 */
   if (s_otaStarted) ArduinoOTA.handle();
 
   /* v1.3 scheduling (the v2.0 priority rule, with a
