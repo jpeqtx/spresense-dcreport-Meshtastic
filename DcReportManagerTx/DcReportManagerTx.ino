@@ -3,7 +3,26 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.7 (2026-12-04).
+ * MQTT transmission. Version 1.8 (2026-12-05).
+ *
+ * v1.8: the MQTT outbox is deepened from 6 to 32
+ * envelopes, and mqttService now drains several
+ * envelopes per pass within a 100 ms budget
+ * (YNGMT, 2026-12-05). Field evidence the same
+ * day: two multi-part marine reports arrived 5 s
+ * apart (3 parts + 2 parts); LoRa delivered every
+ * part, but only the first part reached MQTT -
+ * the 6-deep outbox overflowed (3 drops counted,
+ * 4 parts missing). The drain was the narrower
+ * half of the fault: one envelope per loop pass,
+ * while a LoRa part keeps loop() busy for seconds
+ * at SF11, so a burst filled the outbox faster
+ * than it drained. With 32 slots the scheduled
+ * re-send burst fits in the queue as well, so a
+ * part that misses its first publish is picked up
+ * again by the re-send instead of being lost for
+ * good. The LoRa path, the job queue, the texts
+ * and the drop counting are unchanged.
  *
  * v1.7: the update announcement's wording now
  * matches the v1.6 behaviour (YNGMT's text,
@@ -740,7 +759,7 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
  * fwCheckVersion below). Bump FW_VERSION with
  * every release; it drives the update detection
  * and is named in the boot log line. */
-#define FW_VERSION "1.7"
+#define FW_VERSION "1.8"
 #define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
@@ -2053,7 +2072,10 @@ static uint32_t s_mqttLastPing = 0;
 static uint32_t s_mqttPublished = 0;
 static uint32_t s_mqttDropped = 0;
 
-#define MQTT_OUTBOX_COUNT 6
+/* v1.8: 32 slots (was 6). A burst of two multi-part
+ * reports plus the scheduled re-send must fit whole;
+ * 32 x 300 bytes is under 10 KB. */
+#define MQTT_OUTBOX_COUNT 32
 #define MQTT_ENVELOPE_MAX 300
 static uint8_t s_outbox[MQTT_OUTBOX_COUNT][MQTT_ENVELOPE_MAX];
 static uint16_t s_outboxLen[MQTT_OUTBOX_COUNT];
@@ -2321,7 +2343,11 @@ static void mqttService()
     c.write(ping, 2);
     s_mqttLastPing = now;
   }
-  if (s_outboxCount > 0) {
+  /* v1.8: drain several envelopes per pass, within a
+   * 100 ms budget (was: one per pass - too slow while
+   * LoRa TX keeps loop() busy for seconds at a time). */
+  uint32_t drainStart = millis();
+  while (s_outboxCount > 0) {
     if (mqttPublish(s_outbox[s_outboxTail], s_outboxLen[s_outboxTail])) {
       s_outboxTail = (s_outboxTail + 1) % MQTT_OUTBOX_COUNT;
       s_outboxCount--;
@@ -2329,7 +2355,9 @@ static void mqttService()
     } else {
       s_mqttUp = false;
       s_mqttNextTry = now + 5000;
+      break;
     }
+    if ((uint32_t)(millis() - drainStart) >= 100) break;
   }
 }
 
