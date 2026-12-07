@@ -69,11 +69,18 @@ Splitting reception and transmission across two boards keeps reception free of t
 
 | Colour | Pin | Meaning | Resistor |
 |---|---|---|---|
-| Green | D0 | Data reception (lit while data is arriving) | 100 Ω |
-| Blue | D3 | Normal transmission | 220 Ω |
-| Red | D4 | Priority (high-urgency) transmission | 100 Ω |
+| Green | D0 | Data reception from the SPRESENSE | 100 Ω |
+| Blue | D3 | Normal transmission (no priority) | 220 Ω |
+| Red | D2 | Priority transmission | 100 Ω |
 
-Connect the long leg (+) to the pin's column and the short leg (−) through the resistor to the GND rail.
+- Green: lit while data is arriving from the SPRESENSE. While the link is not established it blinks briefly every 2 s; once the link is up and no data is arriving it stays off.
+- Blue: lit only while a transmission without priority is on the air. That covers MT43 reports in the normal classes (report classification Rc = 3 or higher, including training/test Rc = 7), the scheduled heartbeat (DCR STATUS), NodeInfo, the USB commands test and send (free-text message), the firmware-update announcement, and re-sends of any of these.
+- Red: blinks for a transmission with priority. It is lit while transmitting and keeps blinking at a 0.25 s period for 10 s after the last part. The transmissions are:
+  - Priority 2: every MT44 (L-Alert) message, MT43 reports with report classification Rc = 1, and the MT43 emergency earthquake report (Dc = 1, whatever the Rc)
+  - Priority 1: MT43 reports with report classification Rc = 2 (except the emergency earthquake class above)
+  - Re-sends of these go out at the same priority and blink the red LED again
+
+Put the resistor between the pin and the long leg (+); the short leg (−) goes to the GND rail.
 
 ## Software
 

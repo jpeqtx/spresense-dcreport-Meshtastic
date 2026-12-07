@@ -3,7 +3,23 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.8 (2026-12-05).
+ * MQTT transmission. Version 1.9 (2026-12-07).
+ *
+ * v1.9: two changes for the perfboard unit
+ * (YNGMT, 2026-12-07). (1) The priority TX LED
+ * output moves from D4 (GPIO5) to D2 (GPIO3):
+ * on the perfboard the red LED is wired to D2,
+ * so a priority transmission (an L-Alert, say)
+ * now lights the red LED on the board; D4/D5
+ * stay free for the future display (I2C). The
+ * TX-LED comment block below is aligned with
+ * the perfboard wiring. (2) New USB command
+ * "send <text>": a free-text message
+ * (maintenance information and the like) is
+ * queued at priority 0 and transmitted over
+ * LoRa and MQTT, like the test message; the
+ * USB line buffer grows from 64 to 1024 bytes
+ * for it. Nothing else changes.
  *
  * v1.8: the MQTT outbox is deepened from 6 to 32
  * envelopes, and mqttService now drains several
@@ -355,16 +371,18 @@
 #define PIN_LED 1 /* XIAO D0 = GPIO1 */
 #define LED_HOLD_MS 150
 
-/* TX indicator LEDs (v1.1): green on D3, lit while a
- * normal (priority 0) packet is on the air; red on D4,
- * blinking at a 0.25 s period while a priority packet
- * is transmitted and for PRIO_LED_HOLD_MS after the
- * last part. Wiring matches the D0 LED: anode to the
- * pin, cathode via a resistor to GND (green 220 ohm,
- * red 100 ohm). D8-D10 are the Wio SPI lines and stay
- * unused. */
-#define PIN_LED_TX   4 /* XIAO D3 = GPIO4, green */
-#define PIN_LED_PRIO 5 /* XIAO D4 = GPIO5, red */
+/* TX indicator LEDs (v1.1; pins and colours aligned
+ * with the perfboard in v1.9): blue on D3, lit while
+ * a normal (priority 0) packet is on the air; red on
+ * D2, blinking at a 0.25 s period while a priority
+ * packet is transmitted and for PRIO_LED_HOLD_MS
+ * after the last part. Perfboard wiring: pin ->
+ * resistor -> anode, cathode to GND (D0 green
+ * 100 ohm, D3 blue 220 ohm, D2 red 100 ohm).
+ * D4/D5 stay free for the future display (I2C).
+ * D8-D10 are the Wio SPI lines and stay unused. */
+#define PIN_LED_TX   4 /* XIAO D3 = GPIO4, blue on the perfboard */
+#define PIN_LED_PRIO 3 /* XIAO D2 = GPIO3, red on the perfboard */
 #define PRIO_LED_HOLD_MS 10000
 
 /* Priority of the packet currently inside sendPartP
@@ -759,7 +777,7 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
  * fwCheckVersion below). Bump FW_VERSION with
  * every release; it drives the update detection
  * and is named in the boot log line. */
-#define FW_VERSION "1.8"
+#define FW_VERSION "1.9"
 #define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
@@ -2747,6 +2765,7 @@ void setup()
   Serial.println("Type 'log' to dump the flash log, 'stat' for the counters.");
   Serial.println("Type 'hb' to send a status heartbeat now.");
   Serial.println("Type 'name' to show this node's name and broadcast it (NodeInfo).");
+  Serial.println("Type 'send <text>' to transmit a free-text message (e.g. maintenance info).");
   if (s_logReady) {
     Serial.println("[log] flash log ready");
     char bootMsg[48];
@@ -2786,14 +2805,20 @@ void loop()
   }
   prioLedService();   /* v1.1: red priority LED */
   /* USB monitor command: "test" */
-  static char usbLine[64];
+  static char usbLine[1024];  /* v1.9: room for "send <text>" */
   static size_t usbLen = 0;
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
       usbLine[usbLen] = '\0';
-      if (strcmp(usbLine, "test") == 0) {
+      if (strncmp(usbLine, "send ", 5) == 0 && usbLine[5] != '\0') {
+        /* v1.9: free-text message (maintenance info etc.),
+         * queued at priority 0 like the test message. */
+        enqueueJob(usbLine + 5, strlen(usbLine + 5), 0);
+      } else if (strcmp(usbLine, "send") == 0) {
+        Serial.println("[send] usage: send <text>");
+      } else if (strcmp(usbLine, "test") == 0) {
         const char *msg = "TEST DcReportManagerTx DCR";
         enqueueJob(msg, strlen(msg), 0);
       } else if (strcmp(usbLine, "mqtt") == 0) {
