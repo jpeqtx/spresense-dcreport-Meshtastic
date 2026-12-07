@@ -127,6 +127,18 @@ If no L1S frame arrives for 15 minutes, a reception-silence warning is shown.
 - `test` / `mqtt` / `alarmtest`: transmission, MQTT and alarm-output tests
 - `all on` / `all off`: bypass duplicate suppression and forward everything
 - `sim`: simulation commands
+- `send <text>`: send a free-text message with no priority to LoRa and MQTT
+- `link`: show the link state with the SPRESENSE
+
+#### Telnet console (over Wi-Fi, v1.10 and later)
+
+The same commands as on USB serial are also available over Telnet on Wi-Fi (port 23). Event lines such as the transmission log flow to the console as they happen. Only one connection at a time. There is no password, so it is meant for use inside your own LAN only.
+
+The bundled `dcr-console.py` (for Windows, Python 3) is a ready-made client for it:
+
+    py dcr-console.py
+
+It connects to 192.168.10.101 by default; pass another address as `py dcr-console.py <IP address>`.
 
 ## Specifications and references
 

@@ -3,7 +3,34 @@
  * XIAO ESP32S3 + Wio-SX1262 (B2B) control module for the
  * QZSS DC Report receiver pair: decoding, duplicate
  * judgement, monitoring and Meshtastic-compatible LoRa /
- * MQTT transmission. Version 1.9 (2026-12-07).
+ * MQTT transmission. Version 1.11 (2026-12-07).
+ *
+ * v1.11: fix the telnet mirror (YNGMT,
+ * 2026-12-07). In v1.10 every command reply was
+ * missing on the telnet console while the
+ * greeting and the echo arrived: the Con tee
+ * mirrored a chunk only when the client's
+ * availableForWrite() covered it whole, and on
+ * this core that value never lets a chunk
+ * through, so the guard dropped every reply.
+ * The mirror is now unconditional while a client
+ * is connected (the same way the echo and the
+ * greeting are written). A client that stops
+ * reading can now stall console output; close
+ * it to recover. Nothing else changes.
+ *
+ * v1.10: a telnet console on WiFi port 23
+ * (YNGMT, 2026-12-07). The USB monitor's command
+ * set works over the LAN as well: all console
+ * output is mirrored to the connected telnet
+ * client through the Con tee (see below), and
+ * command lines typed there run through the same
+ * dispatcher (the USB command chain is factored
+ * out into handleCommand). One client at a time;
+ * a new connection replaces the old one. There
+ * is no password - the trust boundary is the
+ * home LAN itself. dcr-console.py is the
+ * reference client for the Windows PC.
  *
  * v1.9: two changes for the perfboard unit
  * (YNGMT, 2026-12-07). (1) The priority TX LED
@@ -347,6 +374,47 @@
 #include "QZQSM.h"   /* vendored + patched copy in this sketch folder (see PATCH-NOTES.md) */
 #include <QZSSDCX.h>
 
+/* ---- v1.10: console output tee + telnet server ----
+ * Con prints to the USB serial and mirrors every
+ * chunk to the telnet client while one is
+ * connected, so the telnet console sees everything
+ * the USB monitor sees: command replies and the
+ * [job] / [lora] event lines alike. A chunk is
+ * mirrored only when the client's send buffer can
+ * take it whole, so a stalled client can never
+ * block the main loop; the USB copy is always
+ * complete. (v1.10 gated the mirror on
+ * availableForWrite(); v1.11 mirrors whenever a
+ * client is connected - see the v1.11 note at
+ * the top.) The telnet server itself is served
+ * by telnetService() in the main loop (below). */
+static WiFiServer s_telnetServer(23);
+static WiFiClient s_telnetClient;
+static bool s_telnetStarted = false;
+
+class ConsoleTee : public Print {
+public:
+  size_t write(uint8_t c) override {
+    return write(&c, 1);
+  }
+  size_t write(const uint8_t *buf, size_t size) override {
+    size_t n = Serial.write(buf, size);
+    if (s_telnetClient && s_telnetClient.connected()) {
+      s_telnetClient.write(buf, size);
+    }
+    return n;
+  }
+};
+static ConsoleTee Con;
+
+static void telnetBegin()
+{
+  s_telnetServer.begin();
+  s_telnetStarted = true;
+  Con.println("[telnet] console ready on port 23");
+}
+
+
 /* ---------------- pins ---------------- */
 #define PIN_NSS   41
 #define PIN_DIO1  39
@@ -675,7 +743,7 @@ static bool sendPartP(const uint8_t *text, size_t len, uint32_t packetId,
   uint8_t pkt[16 + 5 + MAX_PAYLOAD];
   size_t pktLen = buildPacket(text, len, portnum, packetId, pkt, sizeof(pkt));
   if (pktLen == 0) {
-    Serial.println("[lora] buildPacket failed");
+    Con.println("[lora] buildPacket failed");
     return false;
   }
   memcpy(s_lastPkt, pkt, pktLen);
@@ -710,11 +778,11 @@ static bool sendPartP(const uint8_t *text, size_t len, uint32_t packetId,
   if (greenLit) digitalWrite(PIN_LED_TX, LOW);
 
   if (state == RADIOLIB_ERR_NONE) {
-    Serial.printf("[lora] TX ok id=%08lx len=%u (cad tries %d)\n",
+    Con.printf("[lora] TX ok id=%08lx len=%u (cad tries %d)\n",
                   (unsigned long)packetId, (unsigned)pktLen, tries + 1);
     return true;
   }
-  Serial.printf("[lora] TX failed, radio state = %d\n", state);
+  Con.printf("[lora] TX failed, radio state = %d\n", state);
   return false;
 }
 
@@ -777,7 +845,7 @@ static uint8_t countParts(const char *text, size_t len, size_t budget)
  * fwCheckVersion below). Bump FW_VERSION with
  * every release; it drives the update detection
  * and is named in the boot log line. */
-#define FW_VERSION "1.9"
+#define FW_VERSION "1.11"
 #define FWVER_PATH "/fwver.txt"
 static bool s_logReady = false;
 
@@ -895,11 +963,11 @@ static bool enqueueJobR(const char *text, size_t len, uint8_t prio,
           (slot < 0 || s_jobs[j].prio < s_jobs[slot].prio)) { slot = j; }
     }
     if (slot >= 0) {
-      Serial.println("[job] queue full: cancelled a pending repeat to make room for a new block");
+      Con.println("[job] queue full: cancelled a pending repeat to make room for a new block");
     }
   }
   if (slot < 0) {
-    Serial.println("[job] queue full, block dropped");
+    Con.println("[job] queue full, block dropped");
     return false;
   }
   {
@@ -913,7 +981,7 @@ static bool enqueueJobR(const char *text, size_t len, uint8_t prio,
     job.parts = countParts(job.text, len, budget);
     if (job.parts > MAX_PARTS) {
       job.parts = MAX_PARTS;
-      Serial.println("[job] WARNING: block truncated at MAX_PARTS, tail NOT sent");
+      Con.println("[job] WARNING: block truncated at MAX_PARTS, tail NOT sent");
     }
     job.prefixed = !single;
     for (int i = 0; i < job.parts; i++) job.ids[i] = esp_random();
@@ -927,7 +995,7 @@ static bool enqueueJobR(const char *text, size_t len, uint8_t prio,
     job.nextPos = 0;
     job.midRound = false;
     job.active = true;
-    Serial.printf("[job] queued: %u bytes, %u part(s), prio %u\n",
+    Con.printf("[job] queued: %u bytes, %u part(s), prio %u\n",
                   (unsigned)len, (unsigned)job.parts, (unsigned)prio);
     return true;
   }
@@ -1007,7 +1075,7 @@ static void runJobRound(int j)
     if (s_simMode) {
       /* v2.2 virtual check: everything runs, nothing is
        * transmitted or published */
-      Serial.printf("[sim] would TX (%d/%d) len=%u id=%08lx\n",
+      Con.printf("[sim] would TX (%d/%d) len=%u id=%08lx\n",
                     i + 1, (int)job.parts, (unsigned)bl,
                     (unsigned long)job.ids[i]);
       logPrintf("sim", "would TX part %d/%d len=%u",
@@ -1037,7 +1105,7 @@ static void runJobRound(int j)
         job.nextPart = (uint8_t)(i + 1);
         job.nextPos = pos;
         job.midRound = true;
-        Serial.println("[job] preempted by emergency traffic; will resume");
+        Con.println("[job] preempted by emergency traffic; will resume");
         logLine("job", "preempted by emergency traffic");
         s_txPrio = 0;
         s_runningJob = -1;
@@ -1054,7 +1122,7 @@ static void runJobRound(int j)
   } else {
     job.active = false;
     s_jobsDone++;
-    Serial.println("[job] done");
+    Con.println("[job] done");
     logLine("job", "done");
   }
   s_txPrio = 0;
@@ -1716,7 +1784,7 @@ static int queueResends()
     if (enqueueJobR(text, total, e.prio, 1, grp)) count++;
   }
   if (count > 0) {
-    Serial.printf("[resend] %d report(s) re-queued\n", count);
+    Con.printf("[resend] %d report(s) re-queued\n", count);
     logPrintf("resend", "%d report(s) re-queued", count);
   }
   return count;
@@ -1733,7 +1801,7 @@ static bool forwardNew(int mt, uint8_t prio, const char *text,
                        size_t len, const uint8_t *key, uint8_t keyLen,
                        int rc, int dc)
 {
-  Serial.printf("[rx] new report mt=%d rc=%d dc=%d: %u bytes\n",
+  Con.printf("[rx] new report mt=%d rc=%d dc=%d: %u bytes\n",
                 mt, rc, dc, (unsigned)len);
   logPrintf("rx", "new mt=%d rc=%d dc=%d %u bytes",
             mt, rc, dc, (unsigned)len);
@@ -1757,7 +1825,7 @@ static bool forwardNew(int mt, uint8_t prio, const char *text,
   storeResend(key, keyLen, mt, prio, text, dc);
   if (prio >= 1) {
     alarmOn(ALARM_ON_MS);
-    Serial.printf("[alarm] ON (mt=%d rc=%d)\n", mt, rc);
+    Con.printf("[alarm] ON (mt=%d rc=%d)\n", mt, rc);
   }
   return true;
 }
@@ -1770,7 +1838,7 @@ static void noteDuplicate()
 {
   if (++s_dupSinceSummary >= 100) {
     s_dupSinceSummary = 0;
-    Serial.printf("[dup] suppressed x100 supp43=%lu supp44=%lu\n",
+    Con.printf("[dup] suppressed x100 supp43=%lu supp44=%lu\n",
                   (unsigned long)s_dup43, (unsigned long)s_dup44);
     logPrintf("dup", "suppressed x100 supp43=%lu supp44=%lu",
               (unsigned long)s_dup43, (unsigned long)s_dup44);
@@ -1873,7 +1941,7 @@ static void processFrame44(const uint8_t *sf)
   dec.printSummary(cap, dec.r);
   cap.finish();
   if (cap.overflow) {
-    Serial.println("[rx] DCX summary overflowed the capture buffer");
+    Con.println("[rx] DCX summary overflowed the capture buffer");
     logLine("rx", "DCX summary overflow");
   }
   time_t t = time(nullptr);
@@ -2012,11 +2080,11 @@ static void updateLinkState()
   bool up = s_everRx && (millis() - s_lastByteAt <= LINK_TIMEOUT_MS);
   if (up && !s_linkUp) {
     s_linkUp = true;
-    Serial.println("[link] UP: receiving data from Spresense");
+    Con.println("[link] UP: receiving data from Spresense");
     logLine("link", "UP: receiving data from Spresense");
   } else if (!up && s_linkUp) {
     s_linkUp = false;
-    Serial.println("[link] DOWN: no data from Spresense for 11 min");
+    Con.println("[link] DOWN: no data from Spresense for 11 min");
     logLine("link", "DOWN: no data from Spresense for 11 min");
   }
 }
@@ -2025,26 +2093,26 @@ static void printLinkStatus()
 {
   uint32_t now = millis();
   if (!s_everRx) {
-    Serial.printf("[link] NOT established: no data received since boot "
+    Con.printf("[link] NOT established: no data received since boot "
                   "(%lu s)\n", (unsigned long)(now / 1000));
   } else if (s_linkUp) {
-    Serial.printf("[link] ESTABLISHED: last data %lu s ago\n",
+    Con.printf("[link] ESTABLISHED: last data %lu s ago\n",
                   (unsigned long)((now - s_lastByteAt) / 1000));
   } else {
-    Serial.printf("[link] NOT established: no data for %lu min\n",
+    Con.printf("[link] NOT established: no data for %lu min\n",
                   (unsigned long)((now - s_lastByteAt) / 60000));
   }
-  Serial.printf("[link] bytes received: %lu, status blocks: %lu, "
+  Con.printf("[link] bytes received: %lu, status blocks: %lu, "
                 "peer boots: %lu\n",
                 (unsigned long)s_rxTotalBytes,
                 (unsigned long)s_statusBlocks,
                 (unsigned long)s_peerBoots);
   if (s_statusBlocks > 0) {
-    Serial.printf("[link] last status block: %lu s ago\n",
+    Con.printf("[link] last status block: %lu s ago\n",
                   (unsigned long)((now - s_lastStatusMs) / 1000));
   }
   if (s_peerBoots > 0) {
-    Serial.printf("[link] last peer boot banner: %lu s ago\n",
+    Con.printf("[link] last peer boot banner: %lu s ago\n",
                   (unsigned long)((now - s_lastBannerMs) / 1000));
   }
 }
@@ -2064,7 +2132,7 @@ static void alarmService()
   if (s_alarmUntil && (int32_t)(millis() - s_alarmUntil) >= 0) {
     digitalWrite(PIN_ALARM, LOW);
     s_alarmUntil = 0;
-    Serial.println("[alarm] OFF");
+    Con.println("[alarm] OFF");
   }
 }
 
@@ -2177,12 +2245,12 @@ static void mqttQueueLastPacket()
                             packetId, env, sizeof(env));
   if (n == 0) {
     s_mqttDropped++;
-    Serial.println("[mqtt] envelope build failed, dropped");
+    Con.println("[mqtt] envelope build failed, dropped");
     return;
   }
   if (s_outboxCount >= MQTT_OUTBOX_COUNT) {
     s_mqttDropped++;
-    Serial.println("[mqtt] outbox full, envelope dropped (LoRa path unaffected)");
+    Con.println("[mqtt] outbox full, envelope dropped (LoRa path unaffected)");
     logLine("mqtt", "outbox full, envelope dropped");
     return;
   }
@@ -2288,21 +2356,22 @@ static void otaBegin()
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   if (OTA_PASSWORD[0] != '\0') ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([]() {
-    Serial.println("[ota] update starting - LoRa TX pauses");
+    Con.println("[ota] update starting - LoRa TX pauses");
     stateSave();   /* v1.6: flush the state before the update reboot */
   });
   ArduinoOTA.onEnd([]() {
-    Serial.println("[ota] update done, rebooting");
+    Con.println("[ota] update done, rebooting");
   });
   ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("[ota] update FAILED, error %u\n", (unsigned)error);
+    Con.printf("[ota] update FAILED, error %u\n", (unsigned)error);
   });
   ArduinoOTA.begin();
+  telnetBegin();   /* v1.10 */
   s_otaStarted = true;
-  Serial.print("[ota] ready: ");
-  Serial.print(OTA_HOSTNAME);
-  Serial.print(" at ");
-  Serial.println(WiFi.localIP());
+  Con.print("[ota] ready: ");
+  Con.print(OTA_HOSTNAME);
+  Con.print(" at ");
+  Con.println(WiFi.localIP());
 }
 
 static void mqttService()
@@ -2326,7 +2395,7 @@ static void mqttService()
       WiFi.begin(WIFI_SSID, WIFI_PASS);
       s_wifiStarted = true;
       s_wifiDeadline = now + 60000;
-      Serial.println("[mqtt] WiFi connecting...");
+      Con.println("[mqtt] WiFi connecting...");
     }
     return;
   }
@@ -2341,10 +2410,10 @@ static void mqttService()
     if (mqttConnect()) {
       s_mqttUp = true;
       s_mqttLastPing = now;
-      Serial.println("[mqtt] connected to broker");
+      Con.println("[mqtt] connected to broker");
     } else {
       s_mqttNextTry = now + 30000;
-      Serial.println("[mqtt] broker connect failed, retry in 30 s");
+      Con.println("[mqtt] broker connect failed, retry in 30 s");
     }
     return;
   }
@@ -2383,7 +2452,7 @@ static void mqttService()
 static void printLogDump()
 {
   if (!s_logReady) {
-    Serial.println("[log] not available");
+    Con.println("[log] not available");
     return;
   }
   /* v1.2: dump the previous generation first, then the
@@ -2397,25 +2466,25 @@ static void printLogDump()
     File f = LittleFS.open(paths[i], "r");
     if (!f) continue;
     any = true;
-    Serial.printf("[log] %s: %u bytes\n", names[i],
+    Con.printf("[log] %s: %u bytes\n", names[i],
                   (unsigned)f.size());
     uint8_t buf[256];
     while (f.available()) {
       int n = f.read(buf, sizeof(buf));
-      if (n > 0) Serial.write(buf, (size_t)n);
+      if (n > 0) Con.write(buf, (size_t)n);
     }
     f.close();
   }
   if (!any) {
-    Serial.println("[log] empty");
+    Con.println("[log] empty");
     return;
   }
-  Serial.println("[log] end");
+  Con.println("[log] end");
 }
 
 static void printStat()
 {
-  Serial.printf("[stat] sim=%s all=%s rxFrames=%lu bad=%lu "
+  Con.printf("[stat] sim=%s all=%s rxFrames=%lu bad=%lu "
                 "dup43=%lu dup44=%lu dcxEmpty=%lu\n",
                 s_simMode ? "on" : "off", s_allMode ? "on" : "off",
                 (unsigned long)s_rxFrames,
@@ -2423,11 +2492,11 @@ static void printStat()
                 (unsigned long)s_dup43,
                 (unsigned long)s_dup44,
                 (unsigned long)s_dcxEmpty);
-  Serial.printf("[stat] mqttPub=%lu mqttDrop=%lu hbSent=%lu\n",
+  Con.printf("[stat] mqttPub=%lu mqttDrop=%lu hbSent=%lu\n",
                 (unsigned long)s_mqttPublished,
                 (unsigned long)s_mqttDropped,
                 (unsigned long)s_hbSent);
-  Serial.printf("[stat] nodeinfo sent %d\n", s_nodeInfoSent);
+  Con.printf("[stat] nodeinfo sent %d\n", s_nodeInfoSent);
   {
     uint32_t nowSec = millis() / 1000;
     int stored = 0, active = 0;
@@ -2436,7 +2505,7 @@ static void printStat()
       stored++;
       if (nowSec - s_resend[i].lastSeenSec <= RESEND_ACTIVE_SEC) active++;
     }
-    Serial.printf("[stat] resend store: %d report(s), %d still broadcast\n",
+    Con.printf("[stat] resend store: %d report(s), %d still broadcast\n",
                   stored, active);
   }
   if (s_logReady) {
@@ -2450,17 +2519,17 @@ static void printStat()
         f.close();
       }
     }
-    Serial.printf("[stat] log size: %u bytes\n", total);
+    Con.printf("[stat] log size: %u bytes\n", total);
   }
 }
 
 static void printMqttStatus()
 {
   if (!mqttEnabled()) {
-    Serial.println("[mqtt] dormant (WIFI_SSID is empty)");
+    Con.println("[mqtt] dormant (WIFI_SSID is empty)");
     return;
   }
-  Serial.printf("[mqtt] WiFi %s, broker %s, published %lu, "
+  Con.printf("[mqtt] WiFi %s, broker %s, published %lu, "
                 "dropped %lu, outbox %u\n",
                 WiFi.status() == WL_CONNECTED ? "connected" : "down",
                 s_mqttUp ? "connected" : "down",
@@ -2468,9 +2537,9 @@ static void printMqttStatus()
                 (unsigned long)s_mqttDropped,
                 (unsigned)s_outboxCount);
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("[wifi] IP ");
-    Serial.print(WiFi.localIP());
-    Serial.printf(", OTA %s (%s)\n",
+    Con.print("[wifi] IP ");
+    Con.print(WiFi.localIP());
+    Con.printf(", OTA %s (%s)\n",
                   s_otaStarted ? "ready" : "pending", OTA_HOSTNAME);
   }
 }
@@ -2546,10 +2615,10 @@ static void sendHeartbeat()
   if (enqueueJobR(msg, (size_t)n, 0, 1, 0)) {
     s_hbSent++;
     s_hbLastSentMs = millis();
-    Serial.printf("[hb] status queued (%d bytes)\n", n);
+    Con.printf("[hb] status queued (%d bytes)\n", n);
     logLine("hb", msg);
   } else {
-    Serial.println("[hb] skipped: queue full");
+    Con.println("[hb] skipped: queue full");
     logLine("hb", "skipped: queue full");
   }
   /* The scheduled hours also re-send the reports that
@@ -2631,13 +2700,13 @@ static void sendNodeInfo()
   uint8_t user[64];
   size_t un = buildUserProto(user, sizeof(user));
   if (un == 0) {
-    Serial.println("[node] user proto build failed");
+    Con.println("[node] user proto build failed");
     return;
   }
   uint32_t id = esp_random();
   bool ok;
   if (s_simMode) {
-    Serial.printf("[sim] would TX nodeinfo len=%u id=%08lx\n",
+    Con.printf("[sim] would TX nodeinfo len=%u id=%08lx\n",
                   (unsigned)un, (unsigned long)id);
     logPrintf("sim", "would TX nodeinfo len=%u", (unsigned)un);
     ok = true;
@@ -2647,12 +2716,12 @@ static void sendNodeInfo()
   }
   if (ok) {
     s_nodeInfoSent++;
-    Serial.printf("[node] nodeinfo sent: %s (%s) !%08lx\n",
+    Con.printf("[node] nodeinfo sent: %s (%s) !%08lx\n",
                   NODE_LONG_NAME, NODE_SHORT_NAME,
                   (unsigned long)s_nodeNum);
     logLine("node", "nodeinfo sent");
   } else {
-    Serial.println("[node] nodeinfo TX failed");
+    Con.println("[node] nodeinfo TX failed");
     logLine("node", "nodeinfo TX failed");
   }
 }
@@ -2738,8 +2807,8 @@ void setup()
                           LORA_SYNC_WORD, LORA_POWER_DBM, LORA_PREAMBLE,
                           LORA_TCXO_V);
   if (state != RADIOLIB_ERR_NONE) {
-    Serial.printf("DcReportManagerTx: radio begin FAILED, state = %d\n", state);
-    Serial.println("Check the B2B connection between XIAO and Wio-SX1262.");
+    Con.printf("DcReportManagerTx: radio begin FAILED, state = %d\n", state);
+    Con.println("Check the B2B connection between XIAO and Wio-SX1262.");
     return;
   }
   radio.setDio2AsRfSwitch(true);
@@ -2750,34 +2819,161 @@ void setup()
    * works as before. */
   s_logReady = LittleFS.begin(true);
 
-  Serial.println("DcReportManagerTx (Meshtastic-compatible TX)");
-  Serial.printf("node = !%08lx, freq = 923.375 MHz, LongFast, "
+  Con.println("DcReportManagerTx (Meshtastic-compatible TX)");
+  Con.printf("node = !%08lx, freq = 923.375 MHz, LongFast, "
                 "channel DCR (hash 0x57)\n", (unsigned long)s_nodeNum);
-  Serial.printf("name = %s (%s)\n", NODE_LONG_NAME, NODE_SHORT_NAME);
-  Serial.println("Type 'test' on this monitor to send a test message.");
-  Serial.println("Type 'all on' to forward every decoded frame (test mode, no dedupe).");
-  Serial.println("Type 'resend' to re-send the still-broadcast reports now.");
-  Serial.println("Type 'link' to check the Spresense link.");
-  Serial.println("Type 'mqtt' for the direct MQTT uplink status.");
-  Serial.println("OTA: with WIFI_SSID/PASS set, updates arrive over Wi-Fi (network port 'dcr-loratx').");
-  Serial.println("Type 'alarmtest' to drive the alarm output (D1) for 3 s.");
-  Serial.println("Type 'sim on' for a virtual check (no LoRa TX, no MQTT publish).");
-  Serial.println("Type 'log' to dump the flash log, 'stat' for the counters.");
-  Serial.println("Type 'hb' to send a status heartbeat now.");
-  Serial.println("Type 'name' to show this node's name and broadcast it (NodeInfo).");
-  Serial.println("Type 'send <text>' to transmit a free-text message (e.g. maintenance info).");
+  Con.printf("name = %s (%s)\n", NODE_LONG_NAME, NODE_SHORT_NAME);
+  Con.println("Type 'test' on this monitor to send a test message.");
+  Con.println("Type 'all on' to forward every decoded frame (test mode, no dedupe).");
+  Con.println("Type 'resend' to re-send the still-broadcast reports now.");
+  Con.println("Type 'link' to check the Spresense link.");
+  Con.println("Type 'mqtt' for the direct MQTT uplink status.");
+  Con.println("OTA: with WIFI_SSID/PASS set, updates arrive over Wi-Fi (network port 'dcr-loratx').");
+  Con.println("Type 'alarmtest' to drive the alarm output (D1) for 3 s.");
+  Con.println("Type 'sim on' for a virtual check (no LoRa TX, no MQTT publish).");
+  Con.println("Type 'log' to dump the flash log, 'stat' for the counters.");
+  Con.println("Type 'hb' to send a status heartbeat now.");
+  Con.println("Type 'name' to show this node's name and broadcast it (NodeInfo).");
+  Con.println("Type 'send <text>' to transmit a free-text message (e.g. maintenance info).");
+  Con.println("Telnet console on port 23: the same commands over WiFi.");
   if (s_logReady) {
-    Serial.println("[log] flash log ready");
+    Con.println("[log] flash log ready");
     char bootMsg[48];
     snprintf(bootMsg, sizeof(bootMsg),
              "DcReportManagerTx v%s start", FW_VERSION);
     logLine("boot", bootMsg);
   } else {
-    Serial.println("[log] flash log NOT available");
+    Con.println("[log] flash log NOT available");
   }
   fwCheckVersion();   /* v1.5/v1.6 */
   stateLoad();        /* v1.6 */
-  Serial.println("[link] waiting for data from Spresense...");
+  Con.println("[link] waiting for data from Spresense...");
+}
+
+/* v1.10: the command dispatcher, shared by the USB
+ * monitor and the telnet console. */
+static void handleCommand(const char *cmd)
+{
+  if (strncmp(cmd, "send ", 5) == 0 && cmd[5] != '\0') {
+    /* v1.9: free-text message (maintenance info etc.),
+     * queued at priority 0 like the test message. */
+    enqueueJob(cmd + 5, strlen(cmd + 5), 0);
+  } else if (strcmp(cmd, "send") == 0) {
+    Con.println("[send] usage: send <text>");
+  } else if (strcmp(cmd, "test") == 0) {
+    const char *msg = "TEST DcReportManagerTx DCR";
+    enqueueJob(msg, strlen(msg), 0);
+  } else if (strcmp(cmd, "mqtt") == 0) {
+    printMqttStatus();
+  } else if (strcmp(cmd, "alarmtest") == 0) {
+    alarmOn(3000);
+    Con.println("[alarm] test: ON for 3 s");
+  } else if (strcmp(cmd, "all on") == 0) {
+    s_allMode = true;
+    Con.println("[mode] all-forward ON: every MT43/MT44 frame, single send, no dedupe");
+  } else if (strcmp(cmd, "all off") == 0) {
+    s_allMode = false;
+    Con.println("[mode] all-forward OFF: reports only");
+  } else if (strcmp(cmd, "all") == 0) {
+    Con.printf("[mode] all-forward = %s\n", s_allMode ? "on" : "off");
+  } else if (strcmp(cmd, "link") == 0) {
+    printLinkStatus();
+  } else if (strcmp(cmd, "sim") == 0) {
+    Con.printf("[sim] mode = %s\n", s_simMode ? "on" : "off");
+  } else if (strcmp(cmd, "sim on") == 0) {
+    s_simMode = true;
+    Con.println("[sim] ON: nothing will be transmitted or published");
+    logLine("sim", "sim mode on");
+  } else if (strcmp(cmd, "sim off") == 0) {
+    s_simMode = false;
+    Con.println("[sim] OFF: live transmission");
+    logLine("sim", "sim mode off");
+  } else if (strcmp(cmd, "log") == 0) {
+    printLogDump();
+  } else if (strcmp(cmd, "log clear") == 0) {
+    if (s_logReady) {
+      LittleFS.remove(LOG_PATH);
+      LittleFS.remove(LOG_OLD_PATH);   /* v1.2: both generations */
+      logLine("log", "cleared");
+    }
+    Con.println("[log] cleared");
+  } else if (strcmp(cmd, "stat") == 0) {
+    printStat();
+  } else if (strcmp(cmd, "hb") == 0) {
+    sendHeartbeat();
+  } else if (strcmp(cmd, "resend") == 0) {
+    if (queueResends() == 0) {
+      Con.println("[resend] no report is still being broadcast");
+    }
+  } else if (strcmp(cmd, "name") == 0) {
+    Con.printf("[node] long = %s, short = %s, id = !%08lx\n",
+                  NODE_LONG_NAME, NODE_SHORT_NAME,
+                  (unsigned long)s_nodeNum);
+    sendNodeInfo();
+  }
+}
+
+/* v1.10: serve the telnet console. Accepts one
+ * client (a new connection replaces the old one),
+ * strips the telnet IAC negotiation bytes, echoes
+ * input, and feeds complete lines to the same
+ * dispatcher as the USB monitor. Replies and the
+ * event lines reach the client through the Con
+ * tee, so both consoles show the same thing. */
+static void telnetService()
+{
+  static char telLine[1024];
+  static size_t telLen = 0;
+  static uint8_t iac = 0;   /* 0 data, 1 IAC, 2 option, 3 SB, 4 SB+IAC */
+  if (!s_telnetStarted) return;
+  if (!s_telnetClient || !s_telnetClient.connected()) {
+    WiFiClient nc = s_telnetServer.available();
+    if (nc) {
+      if (s_telnetClient) s_telnetClient.stop();
+      s_telnetClient = nc;
+      telLen = 0;
+      iac = 0;
+      static const uint8_t neg[] = { 0xFF, 0xFB, 0x01,   /* IAC WILL ECHO */
+                                     0xFF, 0xFB, 0x03 }; /* IAC WILL SGA  */
+      s_telnetClient.write(neg, sizeof(neg));
+      s_telnetClient.printf("DcReportManagerTx v%s telnet console\r\n"
+                            "Same commands as the USB monitor.\r\n",
+                            FW_VERSION);
+      Con.print("[telnet] client connected: ");
+      Con.println(s_telnetClient.remoteIP());
+    }
+  }
+  if (!s_telnetClient || !s_telnetClient.connected()) return;
+  while (s_telnetClient.available() > 0) {
+    uint8_t b = (uint8_t)s_telnetClient.read();
+    if (iac == 1) {
+      iac = (b == 0xFA) ? 3 : (b >= 0xFB && b <= 0xFE) ? 2 : 0;
+      continue;
+    }
+    if (iac == 2) { iac = 0; continue; }
+    if (iac == 3) { if (b == 0xFF) iac = 4; continue; }
+    if (iac == 4) { iac = (b == 0xF0) ? 0 : 3; continue; }
+    if (b == 0xFF) { iac = 1; continue; }
+    if (b == '\r') continue;
+    if (b == '\n') {
+      telLine[telLen] = '\0';
+      s_telnetClient.print("\r\n");
+      if (telLen > 0) handleCommand(telLine);
+      telLen = 0;
+      continue;
+    }
+    if (b == 0x08 || b == 0x7F) {   /* backspace */
+      if (telLen > 0) {
+        telLen--;
+        s_telnetClient.print("\b \b");
+      }
+      continue;
+    }
+    if (telLen < sizeof(telLine) - 1) {
+      telLine[telLen++] = (char)b;
+      s_telnetClient.write(b);   /* echo (WILL ECHO) */
+    }
+  }
 }
 
 void loop()
@@ -2812,68 +3008,15 @@ void loop()
     if (c == '\r') continue;
     if (c == '\n') {
       usbLine[usbLen] = '\0';
-      if (strncmp(usbLine, "send ", 5) == 0 && usbLine[5] != '\0') {
-        /* v1.9: free-text message (maintenance info etc.),
-         * queued at priority 0 like the test message. */
-        enqueueJob(usbLine + 5, strlen(usbLine + 5), 0);
-      } else if (strcmp(usbLine, "send") == 0) {
-        Serial.println("[send] usage: send <text>");
-      } else if (strcmp(usbLine, "test") == 0) {
-        const char *msg = "TEST DcReportManagerTx DCR";
-        enqueueJob(msg, strlen(msg), 0);
-      } else if (strcmp(usbLine, "mqtt") == 0) {
-        printMqttStatus();
-      } else if (strcmp(usbLine, "alarmtest") == 0) {
-        alarmOn(3000);
-        Serial.println("[alarm] test: ON for 3 s");
-      } else if (strcmp(usbLine, "all on") == 0) {
-        s_allMode = true;
-        Serial.println("[mode] all-forward ON: every MT43/MT44 frame, single send, no dedupe");
-      } else if (strcmp(usbLine, "all off") == 0) {
-        s_allMode = false;
-        Serial.println("[mode] all-forward OFF: reports only");
-      } else if (strcmp(usbLine, "all") == 0) {
-        Serial.printf("[mode] all-forward = %s\n", s_allMode ? "on" : "off");
-      } else if (strcmp(usbLine, "link") == 0) {
-        printLinkStatus();
-      } else if (strcmp(usbLine, "sim") == 0) {
-        Serial.printf("[sim] mode = %s\n", s_simMode ? "on" : "off");
-      } else if (strcmp(usbLine, "sim on") == 0) {
-        s_simMode = true;
-        Serial.println("[sim] ON: nothing will be transmitted or published");
-        logLine("sim", "sim mode on");
-      } else if (strcmp(usbLine, "sim off") == 0) {
-        s_simMode = false;
-        Serial.println("[sim] OFF: live transmission");
-        logLine("sim", "sim mode off");
-      } else if (strcmp(usbLine, "log") == 0) {
-        printLogDump();
-      } else if (strcmp(usbLine, "log clear") == 0) {
-        if (s_logReady) {
-          LittleFS.remove(LOG_PATH);
-          LittleFS.remove(LOG_OLD_PATH);   /* v1.2: both generations */
-          logLine("log", "cleared");
-        }
-        Serial.println("[log] cleared");
-      } else if (strcmp(usbLine, "stat") == 0) {
-        printStat();
-      } else if (strcmp(usbLine, "hb") == 0) {
-        sendHeartbeat();
-      } else if (strcmp(usbLine, "resend") == 0) {
-        if (queueResends() == 0) {
-          Serial.println("[resend] no report is still being broadcast");
-        }
-      } else if (strcmp(usbLine, "name") == 0) {
-        Serial.printf("[node] long = %s, short = %s, id = !%08lx\n",
-                      NODE_LONG_NAME, NODE_SHORT_NAME,
-                      (unsigned long)s_nodeNum);
-        sendNodeInfo();
-      }
+      handleCommand(usbLine);
+
       usbLen = 0;
     } else if (usbLen < sizeof(usbLine) - 1) {
       usbLine[usbLen++] = c;
     }
   }
+
+  telnetService();   /* v1.10 */
 
   alarmService();
   mqttService();
